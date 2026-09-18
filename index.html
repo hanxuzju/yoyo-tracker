@@ -342,6 +342,7 @@
     /* Task list */
     .task-item {
       display: flex;
+      position: relative;
       align-items: center;
       padding: 14px 0;
       border-bottom: 1px solid var(--border);
@@ -367,6 +368,9 @@
       border-color: var(--success);
       color: #fff;
     }
+    .task-item.task-complete-celebrate .task-checkbox {
+      animation: taskCompletePop 0.58s cubic-bezier(0.22, 1.45, 0.36, 1);
+    }
     .task-info { flex: 1; min-width: 0; }
     .task-name { font-size: 0.9375rem; font-weight: 500; }
     .task-meta {
@@ -380,6 +384,55 @@
       color: var(--primary);
       margin-left: 8px;
       flex-shrink: 0;
+    }
+    .task-completion-stars {
+      position: absolute;
+      left: -12px;
+      top: 0;
+      width: 54px;
+      height: 54px;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .task-completion-star {
+      position: absolute;
+      left: 25px;
+      top: 25px;
+      font-size: 0.9rem;
+      line-height: 1;
+      animation: taskStarBurst 0.78s ease-out forwards;
+    }
+    .task-completion-bonus {
+      position: absolute;
+      right: 0;
+      bottom: 22px;
+      color: var(--primary);
+      font-size: 0.8125rem;
+      font-weight: 700;
+      white-space: nowrap;
+      pointer-events: none;
+      animation: taskPointsFloat 0.88s ease-out forwards;
+    }
+    @keyframes taskCompletePop {
+      0% { transform: scale(1); }
+      42% { transform: scale(1.28) rotate(-8deg); }
+      70% { transform: scale(0.94) rotate(3deg); }
+      100% { transform: scale(1) rotate(0); }
+    }
+    @keyframes taskStarBurst {
+      0% { opacity: 0; transform: translate(-50%, -50%) scale(0.35) rotate(0); }
+      22% { opacity: 1; }
+      100% { opacity: 0; transform: translate(calc(-50% + var(--star-x)), calc(-50% + var(--star-y))) scale(1.15) rotate(120deg); }
+    }
+    @keyframes taskPointsFloat {
+      0% { opacity: 0; transform: translateY(8px) scale(0.85); }
+      18% { opacity: 1; transform: translateY(0) scale(1.05); }
+      100% { opacity: 0; transform: translateY(-28px) scale(1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .task-item.task-complete-celebrate .task-checkbox { animation: none; }
+      .task-completion-stars,
+      .task-completion-bonus { display: none; }
     }
     .task-proof-btn {
       display: inline-flex;
@@ -1591,7 +1644,7 @@
     </div>
     <div class="list-item flex-between" onclick="openModal('modal-changelog')">
       <span>当前版本</span>
-      <span class="text-light" id="app-version">v1.30.1</span>
+      <span class="text-light" id="app-version">v1.31.0</span>
     </div>
     <div class="list-item flex-between" onclick="toggleTheme()">
       <span>深色模式</span>
@@ -3088,6 +3141,7 @@ function showDayDetail(dateStr) {
       : `showToast('请先标记完成任务后再上传凭证'); event.stopPropagation();`;
     const item = document.createElement('div');
     item.className = 'task-item';
+    item.dataset.taskId = task.id;
     item.onclick = () => toggleTask(dateStr, task.id);
     item.innerHTML = `
       <div class="task-checkbox ${completed ? 'checked' : ''}">
@@ -3165,6 +3219,41 @@ function showDayDetail(dateStr) {
   showPage('page-day');
 }
 
+function playTaskCompletionAnimation(taskId, points) {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  const taskItem = Array.from(document.querySelectorAll('#day-tasks .task-item'))
+    .find(item => item.dataset.taskId === taskId);
+  if (!taskItem) return;
+
+  const stars = document.createElement('div');
+  stars.className = 'task-completion-stars';
+  const starOffsets = [
+    [-18, -26], [16, -30], [30, -4], [13, 24], [-24, 14]
+  ];
+  starOffsets.forEach(([x, y], index) => {
+    const star = document.createElement('span');
+    star.className = 'task-completion-star';
+    star.textContent = index % 2 === 0 ? '✦' : '★';
+    star.style.setProperty('--star-x', `${x}px`);
+    star.style.setProperty('--star-y', `${y}px`);
+    star.style.animationDelay = `${index * 0.04}s`;
+    stars.appendChild(star);
+  });
+
+  const bonus = document.createElement('div');
+  bonus.className = 'task-completion-bonus';
+  bonus.textContent = Number(points) > 0 ? `+${points} 星光` : '完成啦！';
+  taskItem.append(stars, bonus);
+  taskItem.classList.add('task-complete-celebrate');
+
+  window.setTimeout(() => {
+    taskItem.classList.remove('task-complete-celebrate');
+    stars.remove();
+    bonus.remove();
+  }, 1000);
+}
+
 function toggleTask(dateStr, taskId) {
   if (!state.records[dateStr]) state.records[dateStr] = {};
   const rec = state.records[dateStr][taskId];
@@ -3204,6 +3293,7 @@ function toggleTask(dateStr, taskId) {
   logOperation('toggle_task', `${dateStr} 完成任务「${task ? task.name : taskId}」`);
   saveData();
   showDayDetail(dateStr);
+  playTaskCompletionAnimation(taskId, task ? task.points : 0);
   showToast('已完成');
 }
 
@@ -3291,6 +3381,7 @@ function confirmNoteSelect() {
   closeModal('modal-note-select');
   saveData();
   showDayDetail(dateStr);
+  playTaskCompletionAnimation(taskId, task ? task.points : 0);
   showToast('已完成');
 }
 
@@ -4390,8 +4481,9 @@ async function generateAiSummary(taskStats, totalPoints, totalCompleted, range) 
 }
 
 // ===================== CHANGELOG =====================
-const APP_VERSION = 'v1.30.1';
+const APP_VERSION = 'v1.31.0';
 const CHANGELOG = [
+  { ver: 'v1.31.0', desc: '任务完成时新增激励动效：勾选弹跳、星光散射与积分上浮提示', time: '2026-09-18 10:00:00' },
   { ver: 'v1.30.1', desc: '任务清单中将任务名称以「*」开头的任务置顶显示', time: '2026-09-14 10:00:00' },
   { ver: 'v1.30.0', desc: '统计页新增「一键生成今日提醒」功能，仅妈妈可见，自动生成并复制微信提醒文案', time: '2026-09-02 10:00:00' },
   { ver: 'v1.29.1', desc: '去除任务清单中的分类标签，减少手机端空间占用', time: '2026-08-31 11:00:00' },
