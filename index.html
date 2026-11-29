@@ -1644,7 +1644,11 @@
     </div>
     <div class="list-item flex-between" onclick="openModal('modal-changelog')">
       <span>当前版本</span>
-      <span class="text-light" id="app-version">v1.31.0</span>
+      <span class="text-light" id="app-version">v1.31.1</span>
+    </div>
+    <div class="list-item flex-between" onclick="retryCloudSync()">
+      <span>云端同步</span>
+      <span class="text-light" id="sync-status-text">检测中…</span>
     </div>
     <div class="list-item flex-between" onclick="toggleTheme()">
       <span>深色模式</span>
@@ -2057,6 +2061,15 @@ let isSyncing = false;
 let saveDebounceTimer = null;
 let pendingSave = false;
 let cloudDataStatus = 'unknown'; // 'unknown', 'loaded', 'empty', 'error'
+let cloudSyncState = 'unknown'; // 'unknown', 'syncing', 'ok', 'error'
+let cloudLastSyncOkAt = null;
+let cloudSyncFailedOnce = false;
+let cloudRetryCount = 0;
+let cloudRetryTimer = null;
+let localStoreWarned = false;
+let lastLocalSaveAt = 0;
+const SYNC_OK_KEY = 'yoyo_tracker_sync_ok';
+const LOCAL_DIRTY_KEY = 'yoyo_tracker_dirty';
 
 function initSupabase() {
   try {
@@ -2204,12 +2217,7 @@ async function loadFromSupabase() {
     if (data && data.value) {
       const saved = data.value;
       const cloudUpdated = saved.updatedAt;
-      const localUpdated = localStorage.getItem('yoyo_tracker_sync_time');
-      // 云端数据较旧时直接保留本地，避免覆盖未同步的更改
-      if (cloudUpdated && localUpdated && cloudUpdated <= localUpdated) {
-        return true;
-      }
-      // 执行记录级合并，保留本地较新的任务和记录
+      // 始终按时间戳合并：保留本地较新的数据，同时吸收其他设备的数据
       state.tasks = mergeTasks(state.tasks, saved.tasks || []);
       state.records = mergeRecords(state.records, saved.records || {});
       state.redemptions = mergeRedemptions(state.redemptions, saved.redemptions || []);
@@ -2221,20 +2229,23 @@ async function loadFromSupabase() {
         if (!t.updatedAt) t.updatedAt = t.createdAt || now();
         if (!t.category) t.category = 'other';
       });
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        tasks: state.tasks,
-        records: state.records,
-        redemptions: state.redemptions,
-        checkins: state.checkins,
-        operationLog: state.operationLog
-      }));
+      writeLocalCacheToStorage();
+      cloudDataStatus = 'loaded';
+      cloudSyncState = 'ok';
+      const hadLocalChanges = isLocalDirty();
       if (cloudUpdated) {
-        localStorage.setItem('yoyo_tracker_sync_time', cloudUpdated);
+        cloudLastSyncOkAt = cloudUpdated;
+        try { localStorage.setItem(SYNC_OK_KEY, cloudUpdated); } catch (e) {}
       }
+      // 本地有未上传的改动时，把合并后的完整数据补传云端
+      if (hadLocalChanges) scheduleSaveToCloud();
+      updateSyncStatusUI();
       return true;
     }
   } catch (e) {
     console.error('Supabase load error:', e);
+    cloudSyncState = 'error';
+    updateSyncStatusUI();
   }
   return false;
 }
@@ -2243,19 +2254,26 @@ async function migrateToSupabase() {
   if (!supabaseClient) return;
   if (state.tasks.length === 0 && Object.keys(state.records).length === 0 && state.redemptions.length === 0) return;
   try {
-    await saveToSupabase();
-    showToast('数据已同步到云端');
+    const ok = await saveToSupabase();
+    if (ok) showToast('数据已同步到云端');
   } catch (e) {
     console.error('Migration failed:', e);
   }
 }
 
 async function saveToSupabase() {
-  if (!supabaseClient || isSyncing) {
+  if (!supabaseClient) {
+    cloudSyncState = 'error';
+    updateSyncStatusUI();
+    return false;
+  }
+  if (isSyncing) {
     pendingSave = true;
     return false;
   }
   isSyncing = true;
+  cloudSyncState = 'syncing';
+  updateSyncStatusUI();
   try {
     const ts = now();
     const payload = {
@@ -2269,24 +2287,47 @@ async function saveToSupabase() {
         updatedAt: ts
       }
     };
-    localStorage.setItem('yoyo_tracker_sync_time', ts);
     const { error } = await supabaseClient
       .from('app_data')
       .upsert(payload, { onConflict: 'key' });
 
     if (error) throw error;
+    markCloudSynced(ts);
+    cloudSyncState = 'ok';
+    cloudRetryCount = 0;
+    if (cloudRetryTimer) { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
     pendingSave = false;
     return true;
   } catch (e) {
     console.error('Supabase save error:', e);
+    cloudSyncState = 'error';
     pendingSave = true;
+    if (!cloudSyncFailedOnce) {
+      cloudSyncFailedOnce = true;
+      showToast('云端连接失败，数据已保存在本机');
+    }
     return false;
   } finally {
     isSyncing = false;
-    if (pendingSave) {
-      scheduleSaveToCloud();
+    if (cloudSyncState === 'ok') {
+      if (pendingSave) scheduleSaveToCloud();
+    } else {
+      scheduleCloudRetry();
     }
+    updateSyncStatusUI();
   }
+}
+
+function markCloudSynced(ts) {
+  cloudLastSyncOkAt = ts;
+  try {
+    localStorage.setItem(SYNC_OK_KEY, ts);
+    localStorage.removeItem(LOCAL_DIRTY_KEY);
+  } catch (e) {}
+}
+
+function isLocalDirty() {
+  try { return localStorage.getItem(LOCAL_DIRTY_KEY) === '1'; } catch (e) { return false; }
 }
 
 function scheduleSaveToCloud() {
@@ -2294,6 +2335,71 @@ function scheduleSaveToCloud() {
   saveDebounceTimer = setTimeout(() => {
     saveToSupabase();
   }, 1200);
+}
+
+function scheduleCloudRetry() {
+  if (cloudRetryTimer) return;
+  cloudRetryCount = Math.min(cloudRetryCount + 1, 6);
+  const delay = Math.min(30000 * Math.pow(2, cloudRetryCount - 1), 300000);
+  cloudRetryTimer = setTimeout(() => {
+    cloudRetryTimer = null;
+    if (pendingSave || isLocalDirty()) saveToSupabase();
+  }, delay);
+}
+
+function writeLocalCacheToStorage() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      tasks: state.tasks,
+      records: state.records,
+      redemptions: state.redemptions,
+      checkins: state.checkins,
+      operationLog: state.operationLog
+    }));
+    return true;
+  } catch (e) {
+    console.error('Local cache write failed:', e);
+    if (!localStoreWarned) {
+      localStoreWarned = true;
+      showToast('本机存储空间不足，建议清理部分凭证');
+    }
+    return false;
+  }
+}
+
+function updateSyncStatusUI() {
+  const el = document.getElementById('sync-status-text');
+  if (!el) return;
+  if (cloudSyncState === 'ok') {
+    el.textContent = cloudLastSyncOkAt ? `已同步 · ${formatSyncTime(cloudLastSyncOkAt)}` : '已同步';
+    el.style.color = 'var(--success)';
+  } else if (cloudSyncState === 'syncing') {
+    el.textContent = '同步中…';
+    el.style.color = '';
+  } else if (cloudSyncState === 'error') {
+    el.textContent = '同步失败 · 点击重试';
+    el.style.color = 'var(--danger)';
+  } else {
+    el.textContent = '检测中…';
+    el.style.color = '';
+  }
+}
+
+function formatSyncTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function retryCloudSync() {
+  if (!supabaseClient) {
+    showToast('云端组件未加载，请检查网络后刷新页面');
+    return;
+  }
+  cloudRetryCount = 0;
+  if (cloudRetryTimer) { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
+  showToast('正在重新同步…');
+  saveToSupabase();
 }
 
 function loadData() {
@@ -2311,13 +2417,10 @@ function loadData() {
 }
 
 function saveData() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    tasks: state.tasks,
-    records: state.records,
-    redemptions: state.redemptions,
-    checkins: state.checkins,
-    operationLog: state.operationLog
-  }));
+  lastLocalSaveAt = Date.now();
+  if (writeLocalCacheToStorage()) {
+    try { localStorage.setItem(LOCAL_DIRTY_KEY, '1'); } catch (e) {}
+  }
   if (supabaseClient) {
     scheduleSaveToCloud();
   }
@@ -2395,7 +2498,8 @@ function mergeOperationLogs(local, cloud) {
 }
 
 function initDemoData() {
-  if (state.tasks.length === 0 && (cloudDataStatus === 'empty' || cloudDataStatus === 'error')) {
+  // 仅当云端确认数据为空时初始化示例任务；连接失败时不能写入示例数据，避免恢复后覆盖真实数据
+  if (state.tasks.length === 0 && cloudDataStatus === 'empty') {
     const ts = now();
     state.tasks = [
       { id: genId(), name: '晨读（语文/英语）', points: 5, createdAt: ts, updatedAt: ts, category: 'study', validity: { type: 'permanent', periodic: { enabled: false } }, notes: { enabled: false, items: [] } },
@@ -2435,10 +2539,8 @@ function setupRealtime() {
       if (payload.new && payload.new.value) {
         const saved = payload.new.value;
         const cloudUpdated = saved.updatedAt;
-        const localUpdated = localStorage.getItem('yoyo_tracker_sync_time');
-        if (cloudUpdated && localUpdated && cloudUpdated <= localUpdated) {
-          return;
-        }
+        // 自己的保存回显无需重复合并
+        if (cloudUpdated && cloudLastSyncOkAt && cloudUpdated === cloudLastSyncOkAt) return;
         state.tasks = mergeTasks(state.tasks, saved.tasks || []);
         state.records = mergeRecords(state.records, saved.records || {});
         state.redemptions = mergeRedemptions(state.redemptions, saved.redemptions || []);
@@ -2450,18 +2552,18 @@ function setupRealtime() {
           if (!t.updatedAt) t.updatedAt = t.createdAt || now();
           if (!t.category) t.category = 'other';
         });
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({
-          tasks: state.tasks,
-          records: state.records,
-          redemptions: state.redemptions,
-          checkins: state.checkins,
-          operationLog: state.operationLog
-        }));
+        writeLocalCacheToStorage();
+        cloudSyncState = 'ok';
+        const hadLocalChanges = isLocalDirty();
         if (cloudUpdated) {
-          localStorage.setItem('yoyo_tracker_sync_time', cloudUpdated);
+          cloudLastSyncOkAt = cloudUpdated;
+          try { localStorage.setItem(SYNC_OK_KEY, cloudUpdated); } catch (e) {}
         }
+        // 本机尚有未上传的改动时，把合并结果补传云端
+        if (hadLocalChanges) scheduleSaveToCloud();
+        updateSyncStatusUI();
         refreshCurrentPage();
-        showToast('数据已同步');
+        if (Date.now() - lastLocalSaveAt > 5000) showToast('数据已同步');
       }
     })
     .subscribe();
@@ -4481,9 +4583,10 @@ async function generateAiSummary(taskStats, totalPoints, totalCompleted, range) 
 }
 
 // ===================== CHANGELOG =====================
-const APP_VERSION = 'v1.31.0';
+const APP_VERSION = 'v1.31.1';
 const CHANGELOG = [
-  { ver: 'v1.31.0', desc: '任务完成时新增激励动效：勾选弹跳、星光散射与积分上浮提示', time: '2026-09-18 10:00:00' },
+  { ver: 'v1.31.1', desc: '云端同步状态可见：断连时明确提示并自动重试，恢复后自动合并并补传多端数据', time: '2026-11-29 12:00:00' },
+  { ver: 'v1.31.0', desc: '任务完成时新增激励动效：勾选弹跳、星光散射与积分上浮提示', time: '2026-11-29 10:00:00' },
   { ver: 'v1.30.1', desc: '任务清单中将任务名称以「*」开头的任务置顶显示', time: '2026-09-14 10:00:00' },
   { ver: 'v1.30.0', desc: '统计页新增「一键生成今日提醒」功能，仅妈妈可见，自动生成并复制微信提醒文案', time: '2026-09-02 10:00:00' },
   { ver: 'v1.29.1', desc: '去除任务清单中的分类标签，减少手机端空间占用', time: '2026-08-31 11:00:00' },
@@ -4582,6 +4685,7 @@ function renderProfile() {
   if (resetCard) resetCard.style.display = isAdmin() ? 'block' : 'none';
   const aiConfigCard = document.getElementById('ai-config-card');
   if (aiConfigCard) aiConfigCard.style.display = isAdmin() ? 'block' : 'none';
+  updateSyncStatusUI();
 
   // Backup reminder
   const banner = document.getElementById('backup-banner');
@@ -4917,8 +5021,19 @@ async function init() {
 
   renderRoleSelect();
 
+  try { cloudLastSyncOkAt = localStorage.getItem(SYNC_OK_KEY); } catch (e) {}
+
   const hasLocal = loadLocalCache();
   const supabaseReady = initSupabase();
+
+  window.addEventListener('online', () => {
+    if (!supabaseClient) return;
+    if (pendingSave || isLocalDirty()) {
+      cloudRetryCount = 0;
+      if (cloudRetryTimer) { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
+      saveToSupabase();
+    }
+  });
 
   if (supabaseReady) {
     setupRealtime();
@@ -4929,7 +5044,7 @@ async function init() {
       const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(false), 6000));
       const hasCloud = await Promise.race([loadPromise, timeoutPromise]);
       if (loadingEl) loadingEl.style.display = 'none';
-      cloudDataStatus = hasCloud ? 'loaded' : 'empty';
+      if (cloudDataStatus !== 'error') cloudDataStatus = hasCloud ? 'loaded' : 'empty';
     } else {
       cloudDataStatus = 'loaded';
       loadFromSupabase().then(success => {
@@ -4939,6 +5054,8 @@ async function init() {
     }
   } else {
     cloudDataStatus = hasLocal ? 'loaded' : 'empty';
+    cloudSyncState = 'error';
+    updateSyncStatusUI();
   }
 
   // Always show login page first, wait for password verification
