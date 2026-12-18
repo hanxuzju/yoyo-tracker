@@ -1644,7 +1644,7 @@
     </div>
     <div class="list-item flex-between" onclick="openModal('modal-changelog')">
       <span>当前版本</span>
-      <span class="text-light" id="app-version">v1.31.1</span>
+      <span class="text-light" id="app-version">v1.32.0</span>
     </div>
     <div class="list-item flex-between" onclick="retryCloudSync()">
       <span>云端同步</span>
@@ -2068,6 +2068,7 @@ let cloudRetryCount = 0;
 let cloudRetryTimer = null;
 let localStoreWarned = false;
 let lastLocalSaveAt = 0;
+let localSaveSeq = 0;
 const SYNC_OK_KEY = 'yoyo_tracker_sync_ok';
 const LOCAL_DIRTY_KEY = 'yoyo_tracker_dirty';
 
@@ -2176,6 +2177,8 @@ let state = {
   redemptions: [],
   checkins: {}, // { "2026-05-12": true } — 每日签到记录
   operationLog: [], // 操作日志：{ action, detail, role, ts }
+  deletions: { tasks: {}, redemptions: {} }, // 删除墓碑：{ id: 删除时间ISO }
+  resetAt: null, // 最近一次整体重置/覆盖导入的时间
   currentMonth: new Date(),
   selectedDate: null,
   statsRange: 'week'
@@ -2192,6 +2195,8 @@ function loadLocalCache() {
       state.redemptions = saved.redemptions || [];
       state.checkins = saved.checkins || {};
       state.operationLog = saved.operationLog || [];
+      state.deletions = mergeDeletions(emptyDeletions(), saved.deletions || {});
+      state.resetAt = saved.resetAt || null;
       state.tasks.forEach(t => {
         migrateTaskValidity(t);
         if (!t.notes) t.notes = { enabled: false, items: [] };
@@ -2204,41 +2209,52 @@ function loadLocalCache() {
   return false;
 }
 
+function withTimeout(promise, ms, controller) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (controller) { try { controller.abort(); } catch (e) {} }
+      reject(new Error('云端请求超时'));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).then(
+    value => { clearTimeout(timer); return value; },
+    err => { clearTimeout(timer); throw err; }
+  );
+}
+
+async function fetchCloudValue(timeoutMs) {
+  if (!supabaseClient) return null;
+  let controller = null;
+  try { controller = new AbortController(); } catch (e) {}
+  let query = supabaseClient
+    .from('app_data')
+    .select('value')
+    .eq('key', SUPABASE_DATA_KEY);
+  if (controller && typeof query.abortSignal === 'function') query = query.abortSignal(controller.signal);
+  const { data, error } = await withTimeout(query.single(), timeoutMs || 12000, controller);
+  if (error && error.code !== 'PGRST116') throw error;
+  return data && data.value ? data.value : null;
+}
+
 async function loadFromSupabase() {
   if (!supabaseClient) return false;
   try {
-    const { data, error } = await supabaseClient
-      .from('app_data')
-      .select('value')
-      .eq('key', SUPABASE_DATA_KEY)
-      .single();
-
-    if (error && error.code !== 'PGRST116') throw error;
-    if (data && data.value) {
-      const saved = data.value;
+    const saved = await fetchCloudValue(12000);
+    if (saved) {
       const cloudUpdated = saved.updatedAt;
-      // 始终按时间戳合并：保留本地较新的数据，同时吸收其他设备的数据
-      state.tasks = mergeTasks(state.tasks, saved.tasks || []);
-      state.records = mergeRecords(state.records, saved.records || {});
-      state.redemptions = mergeRedemptions(state.redemptions, saved.redemptions || []);
-      state.checkins = mergeCheckins(state.checkins, saved.checkins || {});
-      state.operationLog = mergeOperationLogs(state.operationLog || [], saved.operationLog || []);
-      state.tasks.forEach(t => {
-        migrateTaskValidity(t);
-        if (!t.notes) t.notes = { enabled: false, items: [] };
-        if (!t.updatedAt) t.updatedAt = t.createdAt || now();
-        if (!t.category) t.category = 'other';
-      });
+      // 始终双向合并：保留本地较新的数据，同时吸收其他设备的数据
+      const mergeResult = applyCloudSnapshot(saved);
       writeLocalCacheToStorage();
       cloudDataStatus = 'loaded';
       cloudSyncState = 'ok';
       const hadLocalChanges = isLocalDirty();
-      if (cloudUpdated) {
+      if (cloudUpdated && (!cloudLastSyncOkAt || cloudUpdated > cloudLastSyncOkAt)) {
         cloudLastSyncOkAt = cloudUpdated;
         try { localStorage.setItem(SYNC_OK_KEY, cloudUpdated); } catch (e) {}
       }
-      // 本地有未上传的改动时，把合并后的完整数据补传云端
-      if (hadLocalChanges) scheduleSaveToCloud();
+      // 本地有未上传的改动，或本地数据比云端更新时，把合并后的完整数据补传云端
+      if (hadLocalChanges || mergeResult.localAhead) scheduleSaveToCloud();
       updateSyncStatusUI();
       return true;
     }
@@ -2269,12 +2285,28 @@ async function saveToSupabase() {
   }
   if (isSyncing) {
     pendingSave = true;
+    scheduleCloudRetry();
     return false;
   }
   isSyncing = true;
   cloudSyncState = 'syncing';
   updateSyncStatusUI();
+  const seqAtStart = localSaveSeq;
+  let mergedFromCloud = false;
   try {
+    // 上传前先拉取云端最新并合并，避免本机旧快照覆盖其他角色刚写入的数据
+    let latest = null;
+    try {
+      latest = await fetchCloudValue(10000);
+    } catch (e) {
+      console.error('Pre-save fetch failed:', e);
+    }
+    const localResetAt = state.resetAt || '';
+    if (latest && !(localResetAt && localResetAt > (latest.resetAt || ''))) {
+      const mergeResult = applyCloudSnapshot(latest);
+      mergedFromCloud = mergeResult.cloudAhead;
+      writeLocalCacheToStorage();
+    }
     const ts = now();
     const payload = {
       key: SUPABASE_DATA_KEY,
@@ -2284,24 +2316,32 @@ async function saveToSupabase() {
         redemptions: state.redemptions,
         checkins: state.checkins,
         operationLog: state.operationLog,
+        deletions: state.deletions || emptyDeletions(),
+        resetAt: state.resetAt || null,
         updatedAt: ts
       }
     };
-    const { error } = await supabaseClient
+    let controller = null;
+    try { controller = new AbortController(); } catch (e) {}
+    let upsertQuery = supabaseClient
       .from('app_data')
       .upsert(payload, { onConflict: 'key' });
+    if (controller && typeof upsertQuery.abortSignal === 'function') upsertQuery = upsertQuery.abortSignal(controller.signal);
+    const { error } = await withTimeout(upsertQuery, 15000, controller);
 
     if (error) throw error;
-    markCloudSynced(ts);
+    markCloudSynced(ts, seqAtStart !== localSaveSeq);
     cloudSyncState = 'ok';
     cloudRetryCount = 0;
     if (cloudRetryTimer) { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
     pendingSave = false;
+    if (mergedFromCloud) refreshCurrentPage();
     return true;
   } catch (e) {
     console.error('Supabase save error:', e);
     cloudSyncState = 'error';
     pendingSave = true;
+    try { localStorage.setItem(LOCAL_DIRTY_KEY, '1'); } catch (err) {}
     if (!cloudSyncFailedOnce) {
       cloudSyncFailedOnce = true;
       showToast('云端连接失败，数据已保存在本机');
@@ -2318,11 +2358,11 @@ async function saveToSupabase() {
   }
 }
 
-function markCloudSynced(ts) {
+function markCloudSynced(ts, keepDirty) {
   cloudLastSyncOkAt = ts;
   try {
     localStorage.setItem(SYNC_OK_KEY, ts);
-    localStorage.removeItem(LOCAL_DIRTY_KEY);
+    if (!keepDirty) localStorage.removeItem(LOCAL_DIRTY_KEY);
   } catch (e) {}
 }
 
@@ -2333,8 +2373,35 @@ function isLocalDirty() {
 function scheduleSaveToCloud() {
   if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
   saveDebounceTimer = setTimeout(() => {
+    saveDebounceTimer = null;
     saveToSupabase();
   }, 1200);
+}
+
+function flushPendingCloudSave() {
+  const hadPendingDebounce = !!saveDebounceTimer;
+  if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null; }
+  if (supabaseClient && (hadPendingDebounce || pendingSave || isLocalDirty())) {
+    saveToSupabase();
+  }
+}
+
+function restartRealtime() {
+  if (!supabaseClient) return;
+  if (syncChannel) {
+    try { supabaseClient.removeChannel(syncChannel); } catch (e) {}
+    syncChannel = null;
+  }
+  setupRealtime();
+}
+
+function resyncFromCloud() {
+  if (!supabaseClient) return;
+  if (document.visibilityState === 'hidden') return;
+  restartRealtime();
+  loadFromSupabase().then(success => {
+    if (success) refreshCurrentPage();
+  });
 }
 
 function scheduleCloudRetry() {
@@ -2354,7 +2421,9 @@ function writeLocalCacheToStorage() {
       records: state.records,
       redemptions: state.redemptions,
       checkins: state.checkins,
-      operationLog: state.operationLog
+      operationLog: state.operationLog,
+      deletions: state.deletions || emptyDeletions(),
+      resetAt: state.resetAt || null
     }));
     return true;
   } catch (e) {
@@ -2418,6 +2487,7 @@ function loadData() {
 
 function saveData() {
   lastLocalSaveAt = Date.now();
+  localSaveSeq++;
   if (writeLocalCacheToStorage()) {
     try { localStorage.setItem(LOCAL_DIRTY_KEY, '1'); } catch (e) {}
   }
@@ -2429,7 +2499,24 @@ function saveData() {
 // ===================== MERGE HELPERS =====================
 function getTaskTime(t) { return t.updatedAt || t.createdAt || '1970-01-01T00:00:00.000Z'; }
 
-function mergeTasks(local, cloud) {
+function emptyDeletions() {
+  return { tasks: {}, redemptions: {} };
+}
+
+function mergeDeletions(local, cloud) {
+  const merged = emptyDeletions();
+  ['tasks', 'redemptions'].forEach(kind => {
+    const l = (local && local[kind]) || {};
+    const c = (cloud && cloud[kind]) || {};
+    Object.keys(l).forEach(id => { if (l[id]) merged[kind][id] = l[id]; });
+    Object.keys(c).forEach(id => {
+      if (c[id] && (!merged[kind][id] || c[id] > merged[kind][id])) merged[kind][id] = c[id];
+    });
+  });
+  return merged;
+}
+
+function mergeTasks(local, cloud, deletions) {
   const map = new Map();
   local.forEach(t => map.set(t.id, t));
   cloud.forEach(t => {
@@ -2438,10 +2525,11 @@ function mergeTasks(local, cloud) {
       map.set(t.id, t);
     }
   });
-  return Array.from(map.values());
+  const delTasks = (deletions && deletions.tasks) || {};
+  return Array.from(map.values()).filter(t => !delTasks[t.id] || delTasks[t.id] < getTaskTime(t));
 }
 
-function mergeRecords(local, cloud) {
+function mergeRecords(local, cloud, deletions) {
   const merged = JSON.parse(JSON.stringify(local));
   for (const date in cloud) {
     if (!merged[date]) merged[date] = {};
@@ -2457,10 +2545,17 @@ function mergeRecords(local, cloud) {
       }
     }
   }
+  const delTasks = (deletions && deletions.tasks) || {};
+  Object.keys(delTasks).forEach(taskId => {
+    for (const date in merged) {
+      const rec = merged[date] && merged[date][taskId];
+      if (rec && (rec.lastEditedAt || '') <= delTasks[taskId]) delete merged[date][taskId];
+    }
+  });
   return merged;
 }
 
-function mergeRedemptions(local, cloud) {
+function mergeRedemptions(local, cloud, deletions) {
   const map = new Map();
   local.forEach(r => map.set(r.id, r));
   cloud.forEach(r => {
@@ -2473,7 +2568,13 @@ function mergeRedemptions(local, cloud) {
       if (cloudTime > localTime) map.set(r.id, r);
     }
   });
-  return Array.from(map.values());
+  const delRedemptions = (deletions && deletions.redemptions) || {};
+  return Array.from(map.values()).filter(r => {
+    const delTs = delRedemptions[r.id];
+    if (!delTs) return true;
+    const t = r.updatedAt || r.createdAt || '1970-01-01T00:00:00.000Z';
+    return delTs < t;
+  });
 }
 
 function mergeCheckins(local, cloud) {
@@ -2495,6 +2596,126 @@ function mergeOperationLogs(local, cloud) {
     }
   });
   return merged.sort((a, b) => (a.ts || '').localeCompare(b.ts || ''));
+}
+
+// 把云端快照合并进本地状态。返回 { localAhead, cloudAhead }，
+// localAhead 表示本机有云端没有/更新的数据（需要补传），cloudAhead 表示云端带来了新数据（需要刷新界面）
+function applyCloudSnapshot(saved) {
+  saved = saved || {};
+  const cloudResetAt = saved.resetAt || '';
+  const localResetAt = state.resetAt || '';
+  let localAhead = false;
+  let cloudAhead = false;
+
+  // 本机执行了更新的重置/覆盖导入：不合并旧云端数据，直接整体上传覆盖
+  if (localResetAt && localResetAt > cloudResetAt) {
+    return { localAhead: true, cloudAhead: false };
+  }
+  // 云端执行了更新的重置/覆盖导入：本机旧数据全部作废
+  if (cloudResetAt && cloudResetAt > localResetAt) {
+    state.tasks = [];
+    state.records = {};
+    state.redemptions = [];
+    state.checkins = {};
+    state.operationLog = [];
+    state.deletions = emptyDeletions();
+    state.resetAt = cloudResetAt;
+    cloudAhead = true;
+  }
+
+  const cloudTasks = saved.tasks || [];
+  const cloudRecords = saved.records || {};
+  const cloudRedemptions = saved.redemptions || [];
+  const cloudCheckins = saved.checkins || {};
+  const cloudDeletions = saved.deletions || emptyDeletions();
+  const localDeletions = state.deletions || emptyDeletions();
+  const mergedDeletions = mergeDeletions(localDeletions, cloudDeletions);
+
+  ['tasks', 'redemptions'].forEach(kind => {
+    const l = localDeletions[kind] || {};
+    const c = cloudDeletions[kind] || {};
+    Object.keys(l).forEach(id => { if (l[id] && (!c[id] || l[id] > c[id])) localAhead = true; });
+    Object.keys(c).forEach(id => { if (c[id] && (!l[id] || c[id] > l[id])) cloudAhead = true; });
+  });
+
+  const localTasks = state.tasks || [];
+  const localRecords = state.records || {};
+  const localRedemptions = state.redemptions || [];
+  const localCheckins = state.checkins || {};
+
+  const cloudTaskMap = new Map(cloudTasks.map(t => [t.id, t]));
+  const localTaskMap = new Map(localTasks.map(t => [t.id, t]));
+  localTasks.forEach(t => {
+    const c = cloudTaskMap.get(t.id);
+    if (!c) {
+      if (!(mergedDeletions.tasks[t.id] && mergedDeletions.tasks[t.id] >= getTaskTime(t))) localAhead = true;
+    } else if (getTaskTime(t) > getTaskTime(c)) {
+      localAhead = true;
+    }
+  });
+  cloudTasks.forEach(t => {
+    if (mergedDeletions.tasks[t.id] && mergedDeletions.tasks[t.id] >= getTaskTime(t)) return;
+    const l = localTaskMap.get(t.id);
+    if (!l || getTaskTime(t) > getTaskTime(l)) cloudAhead = true;
+  });
+
+  const delTasks = mergedDeletions.tasks || {};
+  for (const date in localRecords) {
+    const lrDate = localRecords[date] || {};
+    const crDate = cloudRecords[date] || {};
+    for (const taskId in lrDate) {
+      const lr = lrDate[taskId];
+      if (delTasks[taskId] && delTasks[taskId] >= (lr.lastEditedAt || '')) continue;
+      const cr = crDate[taskId];
+      if (!cr || (lr.lastEditedAt || '') > (cr.lastEditedAt || '')) localAhead = true;
+    }
+  }
+  for (const date in cloudRecords) {
+    const crDate = cloudRecords[date] || {};
+    const lrDate = localRecords[date] || {};
+    for (const taskId in crDate) {
+      const cr = crDate[taskId];
+      if (delTasks[taskId] && delTasks[taskId] >= (cr.lastEditedAt || '')) continue;
+      const lr = lrDate[taskId];
+      if (!lr || (cr.lastEditedAt || '') > (lr.lastEditedAt || '')) cloudAhead = true;
+    }
+  }
+
+  const redemptionTime = r => r.updatedAt || r.createdAt || '1970-01-01T00:00:00.000Z';
+  const cloudRedMap = new Map(cloudRedemptions.map(r => [r.id, r]));
+  const localRedMap = new Map(localRedemptions.map(r => [r.id, r]));
+  localRedemptions.forEach(r => {
+    const c = cloudRedMap.get(r.id);
+    if (!c) localAhead = true;
+    else if (redemptionTime(r) > redemptionTime(c)) localAhead = true;
+  });
+  cloudRedemptions.forEach(r => {
+    const delTs = mergedDeletions.redemptions[r.id];
+    if (delTs && delTs >= redemptionTime(r)) return;
+    const l = localRedMap.get(r.id);
+    if (!l || redemptionTime(r) > redemptionTime(l)) cloudAhead = true;
+  });
+
+  for (const date in localCheckins) {
+    if (localCheckins[date] && !cloudCheckins[date]) localAhead = true;
+  }
+  for (const date in cloudCheckins) {
+    if (cloudCheckins[date] && !localCheckins[date]) cloudAhead = true;
+  }
+
+  state.deletions = mergedDeletions;
+  state.tasks = mergeTasks(localTasks, cloudTasks, mergedDeletions);
+  state.records = mergeRecords(localRecords, cloudRecords, mergedDeletions);
+  state.redemptions = mergeRedemptions(localRedemptions, cloudRedemptions, mergedDeletions);
+  state.checkins = mergeCheckins(localCheckins, cloudCheckins);
+  state.operationLog = mergeOperationLogs(state.operationLog || [], saved.operationLog || []);
+  state.tasks.forEach(t => {
+    migrateTaskValidity(t);
+    if (!t.notes) t.notes = { enabled: false, items: [] };
+    if (!t.updatedAt) t.updatedAt = t.createdAt || now();
+    if (!t.category) t.category = 'other';
+  });
+  return { localAhead, cloudAhead };
 }
 
 function initDemoData() {
@@ -2541,26 +2762,16 @@ function setupRealtime() {
         const cloudUpdated = saved.updatedAt;
         // 自己的保存回显无需重复合并
         if (cloudUpdated && cloudLastSyncOkAt && cloudUpdated === cloudLastSyncOkAt) return;
-        state.tasks = mergeTasks(state.tasks, saved.tasks || []);
-        state.records = mergeRecords(state.records, saved.records || {});
-        state.redemptions = mergeRedemptions(state.redemptions, saved.redemptions || []);
-        state.checkins = mergeCheckins(state.checkins, saved.checkins || {});
-        state.operationLog = mergeOperationLogs(state.operationLog || [], saved.operationLog || []);
-        state.tasks.forEach(t => {
-          migrateTaskValidity(t);
-          if (!t.notes) t.notes = { enabled: false, items: [] };
-          if (!t.updatedAt) t.updatedAt = t.createdAt || now();
-          if (!t.category) t.category = 'other';
-        });
+        const mergeResult = applyCloudSnapshot(saved);
         writeLocalCacheToStorage();
         cloudSyncState = 'ok';
         const hadLocalChanges = isLocalDirty();
-        if (cloudUpdated) {
+        if (cloudUpdated && (!cloudLastSyncOkAt || cloudUpdated > cloudLastSyncOkAt)) {
           cloudLastSyncOkAt = cloudUpdated;
           try { localStorage.setItem(SYNC_OK_KEY, cloudUpdated); } catch (e) {}
         }
-        // 本机尚有未上传的改动时，把合并结果补传云端
-        if (hadLocalChanges) scheduleSaveToCloud();
+        // 本机尚有未上传的改动，或本机数据比云端更新时，把合并结果补传云端
+        if (hadLocalChanges || mergeResult.localAhead) scheduleSaveToCloud();
         updateSyncStatusUI();
         refreshCurrentPage();
         if (Date.now() - lastLocalSaveAt > 5000) showToast('数据已同步');
@@ -3982,6 +4193,9 @@ function deleteEditTask() {
   if (!confirm('确定删除此任务吗？相关完成记录也将失效。')) return;
   const id = document.getElementById('edit-task-id').value;
   const deletedTask = state.tasks.find(t => t.id === id);
+  const delTs = now();
+  if (!state.deletions) state.deletions = emptyDeletions();
+  state.deletions.tasks[id] = delTs;
   state.tasks = state.tasks.filter(t => t.id !== id);
   // Clean records
   for (const date in state.records) {
@@ -4145,6 +4359,8 @@ function deleteEditRedemption() {
   if (!confirm(`确定要删除「${item.name}」的兑换记录吗？对应的 ${item.points} 积分将返还。`)) return;
 
   const deletedRedemption = state.redemptions.find(r => r.id === id);
+  if (!state.deletions) state.deletions = emptyDeletions();
+  state.deletions.redemptions[id] = now();
   state.redemptions = state.redemptions.filter(r => r.id !== id);
   logOperation('delete_redemption', deletedRedemption ? `删除兑换「${deletedRedemption.name}」` : '删除兑换记录');
   saveData();
@@ -4583,8 +4799,9 @@ async function generateAiSummary(taskStats, totalPoints, totalCompleted, range) 
 }
 
 // ===================== CHANGELOG =====================
-const APP_VERSION = 'v1.31.1';
+const APP_VERSION = 'v1.32.0';
 const CHANGELOG = [
+  { ver: 'v1.32.0', desc: '修复多角色数据不同步：上传前先合并云端避免旧数据覆盖、切回前台自动重连并拉取最新、删除任务/兑换同步生效、请求超时自动重试', time: '2026-12-18 20:45:00' },
   { ver: 'v1.31.1', desc: '云端同步状态可见：断连时明确提示并自动重试，恢复后自动合并并补传多端数据', time: '2026-11-29 12:00:00' },
   { ver: 'v1.31.0', desc: '任务完成时新增激励动效：勾选弹跳、星光散射与积分上浮提示', time: '2026-11-29 10:00:00' },
   { ver: 'v1.30.1', desc: '任务清单中将任务名称以「*」开头的任务置顶显示', time: '2026-09-14 10:00:00' },
@@ -4870,6 +5087,8 @@ function resetData() {
   state.redemptions = [];
   state.checkins = {};
   state.operationLog = [];
+  state.deletions = emptyDeletions();
+  state.resetAt = now();
   logOperation('reset_data', '重置所有数据');
   saveData();
   showToast('数据已重置');
@@ -4885,7 +5104,9 @@ function getExportJSON() {
     records: state.records,
     redemptions: state.redemptions,
     checkins: state.checkins,
-    operationLog: state.operationLog
+    operationLog: state.operationLog,
+    deletions: state.deletions || emptyDeletions(),
+    resetAt: state.resetAt || null
   }, null, 2);
 }
 
@@ -4962,6 +5183,8 @@ function parseAndImport(jsonText) {
     state.redemptions = data.redemptions;
     state.checkins = data.checkins || {};
     state.operationLog = data.operationLog || [];
+    state.deletions = mergeDeletions(emptyDeletions(), (data.deletions && typeof data.deletions === 'object') ? data.deletions : {});
+    state.resetAt = now();
     logOperation('import_data', `导入数据：${state.tasks.length}个任务`);
     saveData();
     showToast('数据导入成功');
@@ -5028,12 +5251,32 @@ async function init() {
 
   window.addEventListener('online', () => {
     if (!supabaseClient) return;
-    if (pendingSave || isLocalDirty()) {
+    cloudRetryCount = 0;
+    if (cloudRetryTimer) { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
+    if (pendingSave || isLocalDirty()) saveToSupabase();
+    resyncFromCloud();
+  });
+
+  // 微信/钉钉切到后台时立即上传未保存的改动；切回前台时重连实时通道并拉取其他角色的最新数据
+  document.addEventListener('visibilitychange', () => {
+    if (!supabaseClient) return;
+    if (document.visibilityState === 'hidden') {
+      flushPendingCloudSave();
+    } else {
       cloudRetryCount = 0;
       if (cloudRetryTimer) { clearTimeout(cloudRetryTimer); cloudRetryTimer = null; }
-      saveToSupabase();
+      resyncFromCloud();
     }
   });
+  window.addEventListener('pagehide', () => { flushPendingCloudSave(); });
+  window.addEventListener('pageshow', e => { if (e.persisted) resyncFromCloud(); });
+
+  // 兜底检查：实时通道掉线时重连，仍有未上传改动时自动补传
+  setInterval(() => {
+    if (!supabaseClient || document.visibilityState === 'hidden') return;
+    if (!syncChannel || syncChannel.state !== 'joined') restartRealtime();
+    if (!isSyncing && !saveDebounceTimer && (pendingSave || isLocalDirty())) saveToSupabase();
+  }, 60000);
 
   if (supabaseReady) {
     setupRealtime();
